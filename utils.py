@@ -2,31 +2,6 @@ import math
 import torch
 import torch.nn as nn
 
-def sinusoidal_time_embedding(t: torch.Tensor, dim: int) -> torch.Tensor:
-    """
-    t: (B,) in [0,1]
-    returns: (B, dim)
-    """
-    device = t.device
-    half = dim // 2
-    freqs = torch.exp(
-        torch.linspace(math.log(1.0), math.log(10000.0), half, device=device)
-    )
-    ang = t[:, None] * freqs[None, :]  # (B, half)
-    emb = torch.cat([torch.sin(ang), torch.cos(ang)], dim=-1)  # (B, dim)
-    if dim % 2 == 1:
-        emb = torch.cat([emb, torch.zeros_like(emb[:, :1])], dim=-1)
-    return emb
-
-def sinusoidal_position_embedding(length: int, dim: int, device: torch.device) -> torch.Tensor:
-    """(length, dim) sinusoidal positional embedding for sequences."""
-    pe = torch.zeros(length, dim, device=device)
-    position = torch.arange(0, length, dtype=torch.float32, device=device).unsqueeze(1)
-    div_term = torch.exp(torch.arange(0, dim, 2, device=device).float() * (-math.log(10000.0) / dim))
-    pe[:, 0::2] = torch.sin(position * div_term)
-    pe[:, 1::2] = torch.cos(position * div_term)
-    return pe
-
 def normaliz_prob(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     """Clamp to non-negative and renormalize over the last dimension.
     Keeps tensors on the simplex to behave like probabilities.

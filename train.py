@@ -18,19 +18,19 @@ def parse_args():
     p.add_argument("--name", type=str, default="mnist_u")
     p.add_argument("--data-root", type=str, default="./data")
     p.add_argument("--save-dir", type=str, default="./checkpoints")
-    p.add_argument("--log-dir", type=str, default="./runs", help="TensorBoard log directory")
+    p.add_argument("--log-dir", type=str, default="./runs")
     p.add_argument("--batch-size", type=int, default=64)
-    p.add_argument("--epochs", type=int, default=100)
-    p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--epochs", type=int, default=20)
+    p.add_argument("--lr", type=float, default=2e-3)
     p.add_argument("--weight-decay", type=float, default=1e-4)
     p.add_argument("--num-workers", type=int, default=4)
-    p.add_argument("--image-size", type=int, default=28, help="Target MNIST resolution (square), e.g., 28, 32, 64")
+    p.add_argument("--image-size", type=int, default=28, help="MNIST resolution")
     p.add_argument("--d-model", type=int, default=256)
     p.add_argument("--nhead", type=int, default=8)
-    p.add_argument("--layers", type=int, default=4)
+    p.add_argument("--layers", type=int, default=12)
     p.add_argument("--ffn-dim", dest="ffn_dim", type=int, default=256)
     p.add_argument("--dropout", type=float, default=0)
-    p.add_argument("--conditional", action="store_true", help="Enable class-conditional training on MNIST")
+    p.add_argument("--conditional", type=int, default=0,help="whether class label conditioning")
     return p.parse_args()
 
 def evaluate(model, loader: DataLoader, device: torch.device, conditional: bool = False) -> float:
@@ -59,9 +59,8 @@ def evaluate(model, loader: DataLoader, device: torch.device, conditional: bool 
             count += 1
     return loss_sum / max(1, count)
 
-
 def train(args):
-    args.conditional=True
+    args.conditional=True if not args.conditional==0 else False 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
 
@@ -111,8 +110,8 @@ def train(args):
     scheduler = optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
 
     best_val = float("inf")
-    # Store checkpoints under ./checkpoint/<args.name>
-    args.save_dir = os.path.join("./checkpoint", args.name)
+
+    args.save_dir = os.path.join(args.save_dir, args.name)
     os.makedirs(args.save_dir, exist_ok=True)
     os.makedirs(args.log_dir, exist_ok=True)
 
@@ -181,7 +180,6 @@ def train(args):
             }, best_path)
             print(f"Saved best checkpoint to {best_path}")
 
-    # Close the TensorBoard writer
     writer.close()
 
 

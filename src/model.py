@@ -3,7 +3,6 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from utils import sinusoidal_time_embedding,sinusoidal_position_embedding
 
 class PositionalEncoding(nn.Module):
     """Positional encoding."""
