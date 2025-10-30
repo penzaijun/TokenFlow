@@ -1,0 +1,266 @@
+import os
+from os.path import join as pjoin
+from typing import List, Optional, Tuple, Dict, Any
+from tqdm import tqdm
+import matplotlib.pyplot as plt
+import numpy as np
+
+# Optional heavy deps are imported lazily in the text->CLIP function
+
+
+def pad_to_length(arr: np.ndarray, target_len: int, pad_value: float = 0.0) -> np.ndarray:
+    t = int(arr.shape[0])
+    if t <= target_len:
+        return np.pad(arr, ((0, target_len - t), (0, 0)), mode='constant', constant_values=pad_value)
+    else:
+        return arr[:target_len, :]
+
+
+def _try_plot_hist(data: np.ndarray, title: str, xlabel: str, out_path: str, bins: int = 80) -> Optional[str]:
+    os.makedirs(os.path.dirname(out_path) or '.', exist_ok=True)
+    plt.figure(figsize=(7, 4))
+    plt.hist(data, bins=bins, edgecolor='k', linewidth=0.3)
+    plt.title(title)
+    plt.xlabel(xlabel)
+    plt.ylabel('Count')
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=150)
+    plt.close()
+    return out_path
+
+
+
+def preprocess_humanml3d(
+    source_path: str = './data/HumanML3D/new_joints',
+    all_list_path: str = './data/HumanML3D/all.txt',
+    out_npz_path: str = './data/HumanML3D/preprocessed_joints.npz',
+    max_frame: int = 200,
+    reshape_dim: int = 22 * 3,
+    visualize: bool = True,
+    visualize_dir: str = './data/HumanML3D/analysis'
+) -> Dict[str, Any]:
+    """
+    Load HumanML3D joint sequences listed in `all_list_path`, pad to a common length,
+    and save a single compressed NPZ where each sequence is stored under its `name` key
+    for direct indexing: np.load(file)[name] -> (T_pad, 66) float32. Also stores original
+    length for each sequence under the key `<name>_len`.
+
+    Additionally, saves simple histograms for frame lengths and joint values if visualize=True.
+
+    Truncation/padding policy: All sequences are truncated/padded to exactly 200 frames.
+
+    Returns a summary dict with basic stats and output paths.
+    """
+
+    with open(all_list_path, 'r', encoding='utf-8') as f:
+        names = [ln.strip() for ln in f if ln.strip()]
+    n = len(names)
+    if n == 0:
+        raise ValueError(f'Empty list: {all_list_path}')
+
+    viz_paths: Dict[str, Optional[str]] = {'frame_lengths_hist': None, 'joint_values_hist': None}
+
+    lengths: List[int] = []
+    missing: List[str] = []
+
+    # Pass 1: probe lengths and (optional) max_frame
+    max_found = -1
+    for name in tqdm(names, desc='Pass 1: scan lengths'):
+        npy_path = pjoin(source_path, f'{name}.npy')
+        if not os.path.exists(npy_path):
+            missing.append(name)
+            lengths.append(0)
+            continue
+        dat = np.load(npy_path)
+        dat = dat.reshape(-1, reshape_dim)
+        t = int(dat.shape[0])
+        lengths.append(t)
+        if t > max_found:
+            max_found = t
+
+    if missing:
+        print(f'[preprocess] Warning: {len(missing)} files listed but not found. They will be zero-length.')
+
+    if max_found <= 0:
+        raise ValueError('Unable to determine valid max frame length from data.')
+
+    # After scanning lengths, plot frame length distribution first (if requested)
+    out_lengths = np.array(lengths, dtype=np.int32)
+    if visualize:
+        viz_paths['frame_lengths_hist'] = _try_plot_hist(
+            data=out_lengths[out_lengths > 0],
+            title='Frame Length Distribution',
+            xlabel='Frames per sequence',
+            out_path=pjoin(visualize_dir, 'frame_lengths_hist.png'),
+            bins=80,
+        )
+
+    # Enforce fixed truncation/padding
+    pad_len = max_frame
+
+    # Pass 2: build dictionary entries per sequence
+    d = reshape_dim
+    out_names = np.array(names, dtype='<U64')
+    out_dict: Dict[str, np.ndarray] = {}
+
+    # For joint value visualization, collect all values for histogram
+    sample_values: List[np.ndarray] = []
+
+    for i, name in enumerate(tqdm(names, desc='Pass 2: load+pad')):
+        npy_path = pjoin(source_path, f'{name}.npy')
+        if not os.path.exists(npy_path) or out_lengths[i] == 0:
+            continue
+        dat = np.load(npy_path).reshape(-1, d).astype(np.float32)
+        dat_padded = pad_to_length(dat, pad_len)
+        out_dict[name] = dat_padded
+        out_dict[f"{name}_len"] = np.array(dat.shape[0], dtype=np.int32)
+
+        if visualize:
+            # Collect all joint values (flattened) for histogram
+            sample_values.append(dat.reshape(-1))
+
+    os.makedirs(os.path.dirname(out_npz_path) or '.', exist_ok=True)
+    meta = dict(
+        names=out_names,
+        pad_len=np.array(pad_len, dtype=np.int32),
+        reshape_dim=np.array(d, dtype=np.int32),
+        source_path=np.array(source_path)
+    )
+    np.savez_compressed(out_npz_path, **out_dict, **meta)
+
+    if visualize:
+        # Joint values distribution
+        if sample_values:
+            sampled = np.concatenate(sample_values)
+            viz_paths['joint_values_hist'] = _try_plot_hist(
+                data=sampled,
+                title='Joint Values Distribution',
+                xlabel='Joint value',
+                out_path=pjoin(visualize_dir, 'joint_values_hist.png'),
+                bins=120,
+            )
+
+    summary = {
+        'out_npz_path': out_npz_path,
+        'num_sequences': int(n),
+        'max_frame_used': int(pad_len),
+        'max_frame_found': int(max_found),
+        'num_missing': int(len(missing)),
+        'visualizations': viz_paths,
+    }
+    print('[preprocess] Done:', summary)
+    return summary
+
+
+def preprocess_humanml3d_texts_to_clip(
+    texts_dir: str = './data/HumanML3D/texts',
+    all_list_path: str = './data/HumanML3D/all.txt',
+    out_npz_path: str = './data/HumanML3D/clip_text_embeddings.npz',
+    model_name: str = 'openai/clip-vit-base-patch16',
+    batch_size: int = 1,
+    normalize: bool = False,
+    device: Optional[str] = None,
+) -> Dict[str, Any]:
+
+    try:
+        import torch
+        from transformers import CLIPTokenizer, CLIPModel
+    except Exception as e:
+        raise RuntimeError(
+            'transformers/torch are required for text->CLIP preprocessing. '
+            'Please install: pip install transformers torch --upgrade'
+        ) from e
+
+    if device is None:
+        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+
+    with open(all_list_path, 'r', encoding='utf-8') as f:
+        names = [ln.strip() for ln in f if ln.strip()]
+    if not names:
+        raise ValueError(f'Empty list: {all_list_path}')
+
+    tokenizer = CLIPTokenizer.from_pretrained(model_name)
+    model = CLIPModel.from_pretrained(model_name)
+    model.to(device)
+    model.eval()
+
+    def _read_raw_sentences(txt_path: str) -> List[str]:
+        # raw_sent#tagged#0.0#0.0
+        sents: List[str] = []
+        with open(txt_path, 'r', encoding='utf-8') as f:
+            for ln in f:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                raw = ln.split('#', 1)[0].strip()
+                if raw:
+                    sents.append(raw)
+        return sents
+
+    def _encode_batch(text_batch: List[str]) -> np.ndarray:
+        with torch.no_grad():
+            tok = tokenizer(
+                text_batch,
+                padding=True,
+                truncation=True,
+                max_length=77,
+                return_tensors='pt',
+            )
+            tok = {k: v.to(device) for k, v in tok.items()}
+            feats = model.get_text_features(**tok)  # [B, 512]
+            if normalize:
+                feats = torch.nn.functional.normalize(feats, p=2, dim=-1)
+            return feats.detach().cpu().to(torch.float32).numpy()
+
+    out_dict: Dict[str, np.ndarray] = {}
+    missing: List[str] = []
+    dims_guess: Optional[int] = None
+
+    for name in tqdm(names, desc='CLIP text embeddings'):
+        path = pjoin(texts_dir, f'{name}.txt')
+        if not os.path.exists(path):
+            missing.append(name)
+            continue
+        sents = _read_raw_sentences(path)
+        if not sents:
+            missing.append(name)
+            continue
+
+        feats_list: List[np.ndarray] = []
+        for i in range(0, len(sents), batch_size):
+            batch = sents[i:i + batch_size]
+            feats_np = _encode_batch(batch)  # [b, d]
+            feats_list.append(feats_np)
+        feats_all = np.concatenate(feats_list, axis=0)  # [N, d]
+        feats_all = feats_all.astype(np.float32)
+
+        out_dict[name] = feats_all
+        if dims_guess is None:
+            dims_guess = int(feats_all.shape[1])
+
+    meta = dict(
+        names=np.array(list(out_dict.keys()), dtype='<U64'),
+        model=np.array(model_name),
+        normalized=np.array(bool(normalize)),
+        dim=np.array(int(dims_guess or 0), dtype=np.int32),
+        source_texts_dir=np.array(texts_dir),
+    )
+
+    os.makedirs(os.path.dirname(out_npz_path) or '.', exist_ok=True)
+    np.savez_compressed(out_npz_path, **out_dict, **meta)
+
+    summary = {
+        'out_npz_path': out_npz_path,
+        'num_sequences': int(len(out_dict)),
+        'num_listed': int(len(names)),
+        'num_missing_or_empty': int(len(missing)),
+        'embedding_dim': int(dims_guess or 0),
+        'model': model_name,
+        'normalized': bool(normalize),
+    }
+    print('[preprocess] Text->CLIP done:', summary)
+    return summary
+
+if __name__ == '__main__':
+    #preprocess_humanml3d()
+    preprocess_humanml3d_texts_to_clip()
