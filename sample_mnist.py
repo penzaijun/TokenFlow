@@ -60,7 +60,7 @@ def integrate_flow_snapshots(model,
         if step%snapstep==0:
             xt_snap = xt.clone()  # (B, N)
             snapshots_tokens.append(xt_snap)
-
+    snapshots_tokens[len(snapshots_tokens)-1]=xt.clone()
     return torch.stack(snapshots_tokens, dim=0)  # (T, B, N)
 
 def build_model_from_ckpt_args(ckpt: dict, device: torch.device):

@@ -67,9 +67,9 @@ def train(args):
         normalize=False,
     )
 
-    # inputs (B, T, 66)
+    # inputs (B, T, 263)
     model = VQVae(
-        nfeats=66,
+        nfeats=263,
         quantizer=args.quantizer,
         code_num=args.code_num,
         code_dim=args.code_dim,
@@ -83,7 +83,7 @@ def train(args):
         activation=args.activation,
     ).to(device)
 
-    summary(model, input_data=(torch.zeros(1, 200, 66).to(device),))
+    summary(model, input_data=(torch.zeros(1, 200, 263).to(device),))
     
     opt = optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     scheduler = optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)

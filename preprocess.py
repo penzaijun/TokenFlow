@@ -1,4 +1,4 @@
-import os
+﻿import os
 from os.path import join as pjoin
 from typing import List, Optional, Tuple, Dict, Any
 from tqdm import tqdm
@@ -261,6 +261,155 @@ def preprocess_humanml3d_texts_to_clip(
     print('[preprocess] Text->CLIP done:', summary)
     return summary
 
+def preprocess_humanml3d_to_vq_tokens(
+    vqvae_ckpt_path: str,
+    source_path: str = './data/HumanML3D/new_joint_vecs',
+    all_list_path: str = './data/HumanML3D/all.txt',
+    out_npz_path: str = './data/HumanML3D/vq_tokens.npz',
+    max_frame: int = 200,
+    reshape_dim: int = 263,
+    device: Optional[str] = None,
+    batch_size: int = 8,
+) -> Dict[str, Any]:
+    """
+    Use a specified VQ-VAE checkpoint to encode HumanML3D joint sequences into
+    discrete token sequences and save as a compressed NPZ file mapping
+    `name -> tokens (T_latent,) int64`.
+
+    The input joint sequences are loaded from `source_path` using the names
+    listed in `all_list_path`. Each sequence is truncated/padded to `max_frame`
+    frames before encoding to ensure a consistent latent token length.
+
+    The VQ-VAE architecture is inferred from the checkpoint's saved args.
+    """
+
+    try:
+        import torch
+        from src.vqvae import VQVae
+    except Exception as e:
+        raise RuntimeError(
+            'PyTorch and project modules are required to run VQ-VAE encoding.'
+        ) from e
+
+    if device is None:
+        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    dev = torch.device(device)
+
+    # Load names
+    with open(all_list_path, 'r', encoding='utf-8') as f:
+        names_all = [ln.strip() for ln in f if ln.strip()]
+    if not names_all:
+        raise ValueError(f'Empty list: {all_list_path}')
+
+    # Build model from checkpoint args
+    ckpt = torch.load(vqvae_ckpt_path, map_location='cpu')
+    ckpt_args = ckpt.get('args', {})
+    code_num = int(ckpt_args.get('code_num', 512))
+    code_dim = int(ckpt_args.get('code_dim', 512))
+    width = int(ckpt_args.get('width', 512))
+    depth = int(ckpt_args.get('depth', 3))
+    down_t = int(ckpt_args.get('down_t', 3))
+    stride_t = int(ckpt_args.get('stride_t', 2))
+    dilation_growth_rate = int(ckpt_args.get('dilation_growth_rate', 3))
+    quantizer = ckpt_args.get('quantizer', 'ema_reset')
+    norm = ckpt_args.get('norm', None)
+    activation = ckpt_args.get('activation', 'relu')
+
+    model = VQVae(
+        nfeats=reshape_dim,
+        quantizer=quantizer,
+        code_num=code_num,
+        code_dim=code_dim,
+        output_emb_width=code_dim,
+        down_t=down_t,
+        stride_t=stride_t,
+        width=width,
+        depth=depth,
+        dilation_growth_rate=dilation_growth_rate,
+        norm=norm,
+        activation=activation,
+    )
+    sd = ckpt.get('model', ckpt)
+    model.load_state_dict(sd, strict=True)
+    model.to(dev)
+    model.eval()
+
+    # Helper to encode a batch of sequences
+    @torch.no_grad()
+    def encode_batch(batch_np: List[np.ndarray]) -> List[np.ndarray]:
+        # batch_np: list of (T, D)
+        x = np.stack(batch_np, axis=0).astype(np.float32)  # (B, T, D)
+        xt = torch.from_numpy(x).to(dev)
+        tokens, _ = model.encode(xt)  # (B, T_latent)
+        return [tokens[i].detach().cpu().to(torch.long).numpy() for i in range(tokens.shape[0])]
+
+    # Iterate and encode
+    out_dict: Dict[str, np.ndarray] = {}
+    missing: List[str] = []
+    used_names: List[str] = []
+    lat_len_guess: Optional[int] = None
+
+    cur_batch: List[np.ndarray] = []
+    cur_names: List[str] = []
+
+    for name in tqdm(names_all, desc='VQ-VAE encode'):
+        npy_path = pjoin(source_path, f'{name}.npy')
+        if not os.path.exists(npy_path):
+            missing.append(name)
+            continue
+        dat = np.load(npy_path)
+        dat = dat.reshape(-1, reshape_dim).astype(np.float32)
+        dat = pad_to_length(dat, max_frame)
+
+        cur_batch.append(dat)
+        cur_names.append(name)
+
+        if len(cur_batch) >= batch_size:
+            toks_list = encode_batch(cur_batch)
+            for nm, tk in zip(cur_names, toks_list):
+                out_dict[nm] = tk
+                used_names.append(nm)
+                if lat_len_guess is None:
+                    lat_len_guess = int(tk.shape[0])
+            cur_batch.clear()
+            cur_names.clear()
+
+    if cur_batch:
+        toks_list = encode_batch(cur_batch)
+        for nm, tk in zip(cur_names, toks_list):
+            out_dict[nm] = tk
+            used_names.append(nm)
+            if lat_len_guess is None:
+                lat_len_guess = int(tk.shape[0])
+        cur_batch.clear()
+        cur_names.clear()
+
+    # Save
+    os.makedirs(os.path.dirname(out_npz_path) or '.', exist_ok=True)
+    meta = dict(
+        names=np.array(used_names, dtype='<U64'),
+        pad_len=np.array(int(max_frame), dtype=np.int32),
+        reshape_dim=np.array(int(reshape_dim), dtype=np.int32),
+        latent_len=np.array(int(lat_len_guess or 0), dtype=np.int32),
+        code_num=np.array(int(code_num), dtype=np.int32),
+        down_t=np.array(int(down_t), dtype=np.int32),
+        stride_t=np.array(int(stride_t), dtype=np.int32),
+        source_path=np.array(source_path),
+        checkpoint_path=np.array(vqvae_ckpt_path),
+    )
+    np.savez_compressed(out_npz_path, **out_dict, **meta)
+
+    summary = {
+        'out_npz_path': out_npz_path,
+        'num_encoded': int(len(used_names)),
+        'num_listed': int(len(names_all)),
+        'num_missing': int(len(missing)),
+        'latent_len': int(lat_len_guess or 0),
+        'code_num': int(code_num),
+    }
+    print('[preprocess] VQ tokens done:', summary)
+    return summary
 if __name__ == '__main__':
     #preprocess_humanml3d()
-    preprocess_humanml3d_texts_to_clip()
+    #preprocess_humanml3d_texts_to_clip()
+    preprocess_humanml3d_to_vq_tokens('./checkpoints/vqvae/vqvae.pt')

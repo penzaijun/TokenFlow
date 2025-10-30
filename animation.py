@@ -15,15 +15,18 @@ import mpl_toolkits.mplot3d.axes3d as p3
 def plot_3d_motion(save_path, kinematic_tree, joints, title, figsize=(10, 10), fps=120, radius=4):
 #     matplotlib.use('Agg')
 
-    title_sp = title.split(' ')
+    # Normalize/decide whether to show title
+    title_str = '' if title is None else str(title)
+    show_title = title_str.strip() != '' and title_str.strip().lower() != 'none'
+    title_sp = title_str.split(' ')
     if len(title_sp) > 10:
-        title = '\n'.join([' '.join(title_sp[:10]), ' '.join(title_sp[10:])])
+        title_str = '\n'.join([' '.join(title_sp[:10]), ' '.join(title_sp[10:])])
     def init():
         ax.set_xlim3d([-radius / 2, radius / 2])
         ax.set_ylim3d([0, radius])
         ax.set_zlim3d([0, radius])
-        # print(title)
-        fig.suptitle(title, fontsize=20)
+        if show_title:
+            fig.suptitle(title_str, fontsize=20)
         ax.grid(b=False)
 
     def plot_xzPlane(minx, maxx, miny, minz, maxz):
@@ -36,14 +39,31 @@ def plot_3d_motion(save_path, kinematic_tree, joints, title, figsize=(10, 10), f
         ]
         xz_plane = Poly3DCollection([verts])
         xz_plane.set_facecolor((0.5, 0.5, 0.5, 0.5))
+        try:
+            xz_plane.set_zorder(0)
+        except Exception:
+            pass
         ax.add_collection3d(xz_plane)
 
     #         return ax
 
     # (seq_len, joints_num, 3)
-    data = joints.copy().reshape(len(joints), -1, 3)
+    joints = np.asarray(joints)
+    if joints.ndim == 3 and joints.shape[-1] == 3:
+        data = joints.copy()
+    elif joints.ndim == 2 and joints.shape[-1] % 3 == 0:
+        J = joints.shape[-1] // 3
+        data = joints.reshape(joints.shape[0], J, 3)
+    else:
+        data = joints.copy().reshape(len(joints), -1, 3)
+    data = np.asarray(data, dtype=np.float32)
+    data = np.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0)
     fig = plt.figure(figsize=figsize)
-    ax = p3.Axes3D(fig)
+    try:
+        ax = p3.Axes3D(fig, auto_add_to_figure=False)
+        fig.add_axes(ax)
+    except TypeError:
+        ax = p3.Axes3D(fig)
     init()
     MINS = data.min(axis=0).min(axis=0)
     MAXS = data.max(axis=0).max(axis=0)
@@ -65,8 +85,26 @@ def plot_3d_motion(save_path, kinematic_tree, joints, title, figsize=(10, 10), f
     def update(index):
         #print(index)
         ax.clear()
-        # ax.lines = []
-        # ax.collections = []
+        # Per-frame limits based on current points (autoscale-like)
+        curr = data[index]
+        x_min = float(curr[:, 0].min())
+        x_max = float(curr[:, 0].max())
+        y_min = float(curr[:, 1].min())
+        y_max = float(curr[:, 1].max())
+        z_min = float(curr[:, 2].min())
+        z_max = float(curr[:, 2].max())
+        rx = max(x_max - x_min, 1e-6)
+        ry = max(y_max - y_min, 1e-6)
+        rz = max(z_max - z_min, 1e-6)
+        base = max(rx, ry, rz)
+        pad = 0.15 * base
+        ax.set_xlim3d([x_min - pad, x_max + pad])
+        ax.set_ylim3d([max(0.0, y_min - pad), y_max + pad])
+        ax.set_zlim3d([z_min - pad, z_max + pad])
+        try:
+            ax.set_box_aspect((rx + 2*pad, ry + 2*pad, rz + 2*pad))
+        except Exception:
+            pass
         ax.view_init(elev=120, azim=-90)
         ax.dist = 7.5
         #         ax =
@@ -88,7 +126,10 @@ def plot_3d_motion(save_path, kinematic_tree, joints, title, figsize=(10, 10), f
             ax.plot3D(data[index, chain, 0], data[index, chain, 1], data[index, chain, 2], linewidth=linewidth, color=color)
         #         print(trajec[:index, 0].shape)
 
-        plt.axis('off')
+        try:
+            ax.set_axis_off()
+        except Exception:
+            plt.axis('off')
         ax.set_xticklabels([])
         ax.set_yticklabels([])
         ax.set_zticklabels([])
@@ -111,7 +152,7 @@ def main():
     parser = argparse.ArgumentParser(description='Randomly visualize motions from a folder of .npy files')
     parser.add_argument('--src-dir', default='./data/HumanML3D/new_joints', help='Directory containing .npy motion files')
     parser.add_argument('--out-dir', default='./data/HumanML3D/animation', help='Output directory for animations')
-    parser.add_argument('--num', type=int, default=1, help='Number of files to sample (0 = all)')
+    parser.add_argument('--num', type=int, default=5, help='Number of files to sample (0 = all)')
     parser.add_argument('--seed', type=int, default=0, help='Random seed for sampling when --num > 0')
     parser.add_argument('--recursive', action='store_true', help='Search .npy files recursively under --src-dir')
     parser.add_argument('--fps', type=int, default=20, help='FPS for output animation')

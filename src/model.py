@@ -215,3 +215,100 @@ class ConditionalTokenFlowModel(nn.Module):
 
         v = self.out_proj(h_dec)                                 # (B, N, K)
         return v
+
+
+class ConditionalTokenFlowVecCond(nn.Module):
+    """
+    Conditional TokenFlow with continuous vector condition (e.g., CLIP text embeddings).
+
+    Args:
+        num_tokens: sequence length N
+        vocab_size: number of classes including the special 0 class (K+1)
+        d_model, nhead, num_layers, dim_feedforward, time_embed_dim, dropout: transformer hyperparams
+        cond_dim: dimension of the conditioning vector
+        cond_len: number of conditioning memory tokens
+    """
+
+    def __init__(
+        self,
+        num_tokens: int,
+        vocab_size: int,
+        d_model: int = 256,
+        nhead: int = 8,
+        num_layers: int = 6,
+        dim_feedforward: int = 512,
+        time_embed_dim: int = 256,
+        dropout: float = 0.0,
+        cond_dim: int = 512,
+        cond_len: int = 4,
+    ) -> None:
+        super().__init__()
+        self.num_tokens = num_tokens
+        self.vocab_size = vocab_size
+        self.d_model = d_model
+        self.cond_len = cond_len
+
+        self.pos_encoder = PositionalEncoding(d_model)
+        self.time_encoder = TimeEmb(d_model)
+        self.feat_mixer = nn.Sequential(
+            nn.Linear(d_model * 2, d_model),
+            nn.ReLU(),
+            nn.Linear(d_model, d_model),
+        )
+
+        self.token_emb = nn.Embedding(num_embeddings=vocab_size, embedding_dim=d_model)
+
+        # Project continuous condition to d_model, then expand to cond_len memory tokens
+        self.cond_proj = nn.Sequential(
+            nn.Linear(cond_dim, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model),
+        )
+        self.cond_expander = nn.Sequential(
+            nn.Linear(d_model, d_model * cond_len),
+            nn.SiLU(),
+            nn.Linear(d_model * cond_len, d_model * cond_len),
+        )
+        self.cond_pos_emb = nn.Parameter(torch.zeros(cond_len, d_model))
+
+        decoder_layer = nn.TransformerDecoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=dim_feedforward,
+            dropout=dropout,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        self.decoder = nn.TransformerDecoder(decoder_layer, num_layers=num_layers)
+
+        self.out_proj = nn.Sequential(
+            nn.Linear(d_model, d_model),
+            nn.GELU(),
+            nn.Linear(d_model, vocab_size),
+        )
+
+    def forward(self, x_in: torch.Tensor, t: torch.Tensor, y_vec: torch.Tensor) -> torch.Tensor:
+        """
+        x_in: (B, N) token indices at time t
+        t:    (B,)   time scalar in [0,1]
+        y_vec:(B, D) continuous condition vector (e.g., CLIP)
+        returns: logits (B, N, K)
+        """
+        B, N = x_in.shape
+        assert N == self.num_tokens
+
+        h = self.token_emb(x_in)  # (B, N, d)
+        h = self.pos_encoder(h)
+        emb_t = self.time_encoder(t, x_in.size(1))
+        h = self.feat_mixer(torch.cat([h, emb_t], dim=-1))
+
+        # condition memory
+        y_proj = self.cond_proj(y_vec)                  # (B, d)
+        mem = self.cond_expander(y_proj)                # (B, d*cond_len)
+        mem = mem.view(B, self.cond_len, self.d_model)  # (B, Lc, d)
+        mem = mem + self.cond_pos_emb[None, :, :]
+
+        h_dec = self.decoder(tgt=h, memory=mem)
+        v = self.out_proj(h_dec)
+        return v
