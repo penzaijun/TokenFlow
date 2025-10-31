@@ -150,9 +150,9 @@ def collect_npy_in_dir(src_dir, recursive=False):
 
 def main():
     parser = argparse.ArgumentParser(description='Randomly visualize motions from a folder of .npy files')
-    parser.add_argument('--src-dir', default='./data/HumanML3D/new_joints', help='Directory containing .npy motion files')
+    parser.add_argument('--src-dir', default='./samples', help='Directory containing .npy motion files')
     parser.add_argument('--out-dir', default='./data/HumanML3D/animation', help='Output directory for animations')
-    parser.add_argument('--num', type=int, default=5, help='Number of files to sample (0 = all)')
+    parser.add_argument('--num', type=int, default=0, help='Number of files to sample (0 = all)')
     parser.add_argument('--seed', type=int, default=0, help='Random seed for sampling when --num > 0')
     parser.add_argument('--recursive', action='store_true', help='Search .npy files recursively under --src-dir')
     parser.add_argument('--fps', type=int, default=20, help='FPS for output animation')

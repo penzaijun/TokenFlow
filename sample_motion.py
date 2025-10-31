@@ -147,11 +147,11 @@ def main():
         # Map to code indices [0..K-1]
         z_idx = torch.clamp(xt.to(torch.long) - 1, min=0)
 
-        # Decode each to joints and save
+        # Decode each to feature vectors (T, 263) and save
         for i_in_batch, idx in enumerate(batch_idx):
             name = names[idx]
             zi = z_idx[i_in_batch].detach().cpu()
-            joints = vqvae.decode(zi.to(device)).detach().cpu().numpy()[0]  # (T, 66)
+            joints = vqvae.decode(zi.to(device)).detach().cpu().numpy()[0]  # (T, 263)
             out_path = os.path.join(args.out_dir, f"{name}.npy")
             os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
             import numpy as np

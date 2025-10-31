@@ -31,19 +31,20 @@ def _try_plot_hist(data: np.ndarray, title: str, xlabel: str, out_path: str, bin
 
 
 def preprocess_humanml3d(
-    source_path: str = './data/HumanML3D/new_joints',
+    source_path: str = './data/HumanML3D/new_joint_vecs',
     all_list_path: str = './data/HumanML3D/all.txt',
     out_npz_path: str = './data/HumanML3D/preprocessed_joints.npz',
     max_frame: int = 200,
-    reshape_dim: int = 22 * 3,
+    reshape_dim: int = 263,
     visualize: bool = True,
     visualize_dir: str = './data/HumanML3D/analysis'
 ) -> Dict[str, Any]:
     """
-    Load HumanML3D joint sequences listed in `all_list_path`, pad to a common length,
-    and save a single compressed NPZ where each sequence is stored under its `name` key
-    for direct indexing: np.load(file)[name] -> (T_pad, 66) float32. Also stores original
-    length for each sequence under the key `<name>_len`.
+    Load HumanML3D 263-D joint feature vectors ("new joint vec") listed in `all_list_path`,
+    pad to a common length, and save a single compressed NPZ where each sequence is stored
+    under its `name` key for direct indexing:
+      np.load(file)[name] -> (T_pad, 263) float32.
+    Also stores original length for each sequence under the key `<name>_len`.
 
     Additionally, saves simple histograms for frame lengths and joint values if visualize=True.
 
@@ -266,19 +267,22 @@ def preprocess_humanml3d_to_vq_tokens(
     source_path: str = './data/HumanML3D/new_joint_vecs',
     all_list_path: str = './data/HumanML3D/all.txt',
     out_npz_path: str = './data/HumanML3D/vq_tokens.npz',
-    max_frame: int = 200,
+    max_tokens: int = 50,
     reshape_dim: int = 263,
     device: Optional[str] = None,
-    batch_size: int = 8,
 ) -> Dict[str, Any]:
     """
     Use a specified VQ-VAE checkpoint to encode HumanML3D joint sequences into
     discrete token sequences and save as a compressed NPZ file mapping
-    `name -> tokens (T_latent,) int64`.
+    `name -> tokens (max_tokens,) int64`.
 
-    The input joint sequences are loaded from `source_path` using the names
-    listed in `all_list_path`. Each sequence is truncated/padded to `max_frame`
-    frames before encoding to ensure a consistent latent token length.
+    Pipeline changes:
+      - No batching; uses batch size = 1.
+      - After loading each sequence, normalize using Mean.npy/Std.npy under the
+        HumanML3D root directory.
+      - Encode to VQ tokens, then pad/truncate tokens to `max_tokens` using
+        pad id 512 as the blank class.
+      - Also run VQ-VAE forward pass to compute L1 loss on normalized features.
 
     The VQ-VAE architecture is inferred from the checkpoint's saved args.
     """
@@ -334,23 +338,22 @@ def preprocess_humanml3d_to_vq_tokens(
     model.to(dev)
     model.eval()
 
-    # Helper to encode a batch of sequences
-    @torch.no_grad()
-    def encode_batch(batch_np: List[np.ndarray]) -> List[np.ndarray]:
-        # batch_np: list of (T, D)
-        x = np.stack(batch_np, axis=0).astype(np.float32)  # (B, T, D)
-        xt = torch.from_numpy(x).to(dev)
-        tokens, _ = model.encode(xt)  # (B, T_latent)
-        return [tokens[i].detach().cpu().to(torch.long).numpy() for i in range(tokens.shape[0])]
+    # Locate and load normalization stats
+    data_root = os.path.dirname(os.path.abspath(source_path))
+    mean_path = pjoin(data_root, 'Mean.npy')
+    std_path = pjoin(data_root, 'Std.npy')
+    if not os.path.isfile(mean_path) or not os.path.isfile(std_path):
+        raise FileNotFoundError(f'Mean/Std files not found under {data_root}. Expected Mean.npy and Std.npy')
+    mean_np = np.load(mean_path).astype(np.float32).reshape(-1)
+    std_np = np.load(std_path).astype(np.float32).reshape(-1)
+    mean_t = torch.from_numpy(mean_np).to(dev)
+    std_t = torch.from_numpy(std_np).to(dev)
 
-    # Iterate and encode
+    # Iterate and encode (batch size = 1)
     out_dict: Dict[str, np.ndarray] = {}
     missing: List[str] = []
     used_names: List[str] = []
-    lat_len_guess: Optional[int] = None
-
-    cur_batch: List[np.ndarray] = []
-    cur_names: List[str] = []
+    l1_losses: List[float] = []
 
     for name in tqdm(names_all, desc='VQ-VAE encode'):
         npy_path = pjoin(source_path, f'{name}.npy')
@@ -359,43 +362,53 @@ def preprocess_humanml3d_to_vq_tokens(
             continue
         dat = np.load(npy_path)
         dat = dat.reshape(-1, reshape_dim).astype(np.float32)
-        dat = pad_to_length(dat, max_frame)
 
-        cur_batch.append(dat)
-        cur_names.append(name)
+        # Normalize: (T, D) using per-feature mean/std
+        x_np = (dat - mean_np) / std_np
 
-        if len(cur_batch) >= batch_size:
-            toks_list = encode_batch(cur_batch)
-            for nm, tk in zip(cur_names, toks_list):
-                out_dict[nm] = tk
-                used_names.append(nm)
-                if lat_len_guess is None:
-                    lat_len_guess = int(tk.shape[0])
-            cur_batch.clear()
-            cur_names.clear()
+        # Encode with batch size 1
+        with torch.no_grad():
+            xt = torch.from_numpy(x_np).to(dev).unsqueeze(0)  # (1, T, D)
+            if xt.shape[1]<=4:
+                print(name)
+                continue
+            # VQ encode to tokens
+            tokens_t, _ = model.encode(xt)  # (1, T_latent)
+            tokens_1d = tokens_t[0].detach().cpu().to(torch.long).numpy()  # (T_latent,)
 
-    if cur_batch:
-        toks_list = encode_batch(cur_batch)
-        for nm, tk in zip(cur_names, toks_list):
-            out_dict[nm] = tk
-            used_names.append(nm)
-            if lat_len_guess is None:
-                lat_len_guess = int(tk.shape[0])
-        cur_batch.clear()
-        cur_names.clear()
+            # Forward for L1 loss in normalized space
+            x_rec, _, _ = model(xt)  # (1, T, D)
+            # Align lengths if any discrepancy (should match, but be safe)
+            T_in = xt.shape[1]
+            T_rec = x_rec.shape[1]
+            T_min = int(min(T_in, T_rec))
+            l1 = torch.nn.functional.l1_loss(x_rec[:, :T_min], xt[:, :T_min], reduction='mean').item()
+            l1_losses.append(float(l1))
+
+        # Post-process tokens: pad/truncate to max_tokens with pad id 512
+        pad_id = 512
+        if tokens_1d.shape[0] < max_tokens:
+            pad_len = max_tokens - int(tokens_1d.shape[0])
+            tokens_proc = np.pad(tokens_1d, (0, pad_len), mode='constant', constant_values=pad_id)
+        else:
+            tokens_proc = tokens_1d[:max_tokens]
+
+        out_dict[name] = tokens_proc.astype(np.int64)
+        used_names.append(name)
 
     # Save
     os.makedirs(os.path.dirname(out_npz_path) or '.', exist_ok=True)
     meta = dict(
         names=np.array(used_names, dtype='<U64'),
-        pad_len=np.array(int(max_frame), dtype=np.int32),
         reshape_dim=np.array(int(reshape_dim), dtype=np.int32),
-        latent_len=np.array(int(lat_len_guess or 0), dtype=np.int32),
+        max_tokens=np.array(int(max_tokens), dtype=np.int32),
+        pad_token_id=np.array(512, dtype=np.int32),
         code_num=np.array(int(code_num), dtype=np.int32),
         down_t=np.array(int(down_t), dtype=np.int32),
         stride_t=np.array(int(stride_t), dtype=np.int32),
         source_path=np.array(source_path),
         checkpoint_path=np.array(vqvae_ckpt_path),
+        avg_l1_loss=np.array(float(np.mean(l1_losses) if l1_losses else 0.0), dtype=np.float32),
     )
     np.savez_compressed(out_npz_path, **out_dict, **meta)
 
@@ -404,8 +417,9 @@ def preprocess_humanml3d_to_vq_tokens(
         'num_encoded': int(len(used_names)),
         'num_listed': int(len(names_all)),
         'num_missing': int(len(missing)),
-        'latent_len': int(lat_len_guess or 0),
+        'max_tokens': int(max_tokens),
         'code_num': int(code_num),
+        'avg_l1_loss': float(np.mean(l1_losses) if l1_losses else 0.0),
     }
     print('[preprocess] VQ tokens done:', summary)
     return summary
