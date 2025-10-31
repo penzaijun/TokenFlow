@@ -24,7 +24,7 @@ def integrate_flow_snapshots(model,
                              steps: int,
                              device: torch.device,
                              num_snapshots: int = 6,
-                             t_min: float = 1e-4,
+                             t_min: float = 0,
                              y = None) -> torch.Tensor:
     """
     Returns: (num, B, N)
@@ -44,7 +44,6 @@ def integrate_flow_snapshots(model,
     dt = 1 / steps
     t = t_min * torch.ones(num_samples, device=device)
 
-    targets = torch.linspace(1.0 / num_snapshots, 1.0, steps=num_snapshots, device=device)
     snapshots_tokens = []
     step,snapstep=0,steps//num_snapshots
 

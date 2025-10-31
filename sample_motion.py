@@ -8,22 +8,23 @@ from tqdm.auto import tqdm
 from src.dataset import HumanML3DTokenDataset
 from src.model import ConditionalTokenFlowVecCond
 from src.vqvae import VQVae
+from src.motion_process import recover_from_ric
 from utils import forward_velocity, sample_tokens
 
 
 def parse_args():
     p = argparse.ArgumentParser(description="Sample motion from conditional TokenFlow and decode with VQ-VAE.")
-    p.add_argument("--ckpt", type=str, required=True, help="Path to trained TokenFlow checkpoint")
-    p.add_argument("--vqvae-ckpt", type=str, required=True, help="Path to trained VQVAE checkpoint for decoding")
+    p.add_argument("--ckpt", type=str, default='./checkpoints/mo.pt', help="Path to trained TokenFlow checkpoint")
+    p.add_argument("--vqvae-ckpt", type=str, default='./checkpoints/vqvae/vqvae.pt', help="Path to trained VQVAE checkpoint for decoding")
     p.add_argument("--data-root", type=str, default="./data/HumanML3D", help="HumanML3D data root")
     p.add_argument("--tokens-npz", type=str, default="vq_tokens.npz")
     p.add_argument("--clip-npz", type=str, default="clip_text_embeddings.npz")
     p.add_argument("--split", type=str, default="test", choices=["test", "val", "train"], help="Dataset split to read texts from")
     p.add_argument("--out-dir", type=str, default="./samples/motion_joints")
     p.add_argument("--steps", type=int, default=200, help="ODE integration steps")
-    p.add_argument("--batch-size", type=int, default=16)
-    p.add_argument("--limit", type=int, default=None, help="Optional cap on number of sequences")
-    p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--batch-size", type=int, default=1)
+    p.add_argument("--limit", type=int, default=5, help="Optional cap on number of sequences")
+    p.add_argument("--seed", type=int, default=42)
     return p.parse_args()
 
 
@@ -52,11 +53,11 @@ def integrate_flow_final(model: ConditionalTokenFlowVecCond,
                          cond: torch.Tensor,
                          steps: int,
                          device: torch.device,
-                         t_min: float = 1e-4) -> torch.Tensor:
+                         t_min: float = 0) -> torch.Tensor:
     """
     Integrate TokenFlow ODE forward and return final tokens xt at t=1.
     cond: (B, D)
-    returns: tokens (B, N) in [0..K]
+    returns: tokens (B, N) in [0..C]
     """
     model.eval()
     B = cond.shape[0]
@@ -70,12 +71,11 @@ def integrate_flow_final(model: ConditionalTokenFlowVecCond,
     dt = 1.0 / steps
     t = t_min * torch.ones(B, device=device)
 
-    for _ in range(steps):
+    while t.max() <= 1 - dt:
         pt = pxt + dt * forward_velocity(model, xt, t, pxt, y=cond)
         xt = sample_tokens(pt)
         pxt = torch.nn.functional.one_hot(xt, num_classes=C).to(pt.dtype)
         t = torch.clamp(t + dt, max=1.0)
-
     return xt
 
 
@@ -119,6 +119,14 @@ def main():
 
     # Load VQ-VAE for decoding
     vqvae = load_vqvae_from_ckpt(args.vqvae_ckpt, device)
+    # Load normalization stats for denormalization after decode
+    import numpy as np
+    mean_path = os.path.join(args.data_root, "Mean.npy")
+    std_path = os.path.join(args.data_root, "Std.npy")
+    if not (os.path.isfile(mean_path) and os.path.isfile(std_path)):
+        raise FileNotFoundError(f"Mean/Std not found under {args.data_root}. Expect Mean.npy and Std.npy")
+    mean = np.load(mean_path).astype(np.float32).reshape(-1)
+    std = np.load(std_path).astype(np.float32).reshape(-1)
 
     # Dataset for conditions
     ds = HumanML3DTokenDataset(
@@ -135,6 +143,10 @@ def main():
 
     # Iterate in batches over the first `total` items
     bs = args.batch_size
+    # Collect texts for all sampled names
+    texts_dir = os.path.join(args.data_root, "texts")
+    texts_map = {}
+
     for start in tqdm(range(0, total, bs)):
         end = min(start + bs, total)
         batch_idx = list(range(start, end))
@@ -144,20 +156,72 @@ def main():
 
         # Integrate to final tokens
         xt = integrate_flow_final(flow_model, cond, steps=args.steps, device=device)  # (B, N)
+        
+        xt_raw = xt.detach()  # (B, N)
+        trailing_zeros_list = []
+        for b in range(xt_raw.size(0)):
+            row = xt_raw[b]                     # (N,)
+            rev = row.flip(0)                   # 反转，便于从尾部找第一个非零
+            nz = (rev != 0).nonzero(as_tuple=False)
+            if nz.numel() > 0:
+                trailing_zeros = nz[0].item()   # 第一个非零在反转向量中的位置 = 尾随 0 的数量
+            else:
+                trailing_zeros = row.numel()    # 全 0
+            trailing_zeros_list.append(trailing_zeros)
         # Map to code indices [0..K-1]
         z_idx = torch.clamp(xt.to(torch.long) - 1, min=0)
-
-        # Decode each to feature vectors (T, 263) and save
+        
+        # Decode each to joints (T, 22, 3) and save; also gather texts
         for i_in_batch, idx in enumerate(batch_idx):
             name = names[idx]
             zi = z_idx[i_in_batch].detach().cpu()
-            joints = vqvae.decode(zi.to(device)).detach().cpu().numpy()[0]  # (T, 263)
+            
+            # Decode to normalized features (T, 263)
+            feats_norm = vqvae.decode(zi.to(device)).detach().cpu().numpy()[0]
+            tz = trailing_zeros_list[i_in_batch]
+            if tz > 0:
+                T_eff = max(0, xt_raw.shape[1] - tz)
+                feats_norm = feats_norm[:(T_eff*4-1)]
+            # Denormalize then recover joints (T, 22, 3)
+            feats_denorm = feats_norm * std + mean
+            feats_denorm_t = torch.from_numpy(feats_denorm).float().unsqueeze(0)  # (1, T, 263)
+            joints_t = recover_from_ric(feats_denorm_t, joints_num=22)  # (1, T, 22, 3)
+            joints = joints_t.squeeze(0).cpu().numpy()
+
             out_path = os.path.join(args.out_dir, f"{name}.npy")
             os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-            import numpy as np
             np.save(out_path, joints)
 
-    print(f"Saved decoded joints to {args.out_dir}")
+            # Read texts for this sample
+            try:
+                txt_path = os.path.join(texts_dir, f"{name}.txt")
+                if os.path.isfile(txt_path):
+                    with open(txt_path, 'r', encoding='utf-8') as f:
+                        # Each line format: raw#tagged#0.0#0.0 -> take raw
+                        raw_sents = []
+                        for ln in f:
+                            ln = ln.strip()
+                            if not ln:
+                                continue
+                            raw = ln.split('#', 1)[0].strip()
+                            if raw:
+                                raw_sents.append(raw)
+                        if raw_sents:
+                            texts_map[name] = raw_sents
+                else:
+                    texts_map[name] = []
+            except Exception:
+                texts_map[name] = []
+
+    # Save a single JSON with texts for all sampled items
+    try:
+        import json
+        with open(os.path.join(args.out_dir, 'texts.json'), 'w', encoding='utf-8') as f:
+            json.dump(texts_map, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"Warning: failed to save texts.json: {e}")
+
+    print(f"Saved decoded joints (T,22,3) and texts to {args.out_dir}")
 
 
 if __name__ == "__main__":

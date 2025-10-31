@@ -262,6 +262,7 @@ class HumanML3DTokenDataset(Dataset):
         name = self.names[idx]
         tok = self.tokens_npz[name].astype(np.int64)  # (T,)
         tokens = torch.from_numpy(tok) + 1  # shift to [1..K]
+        tokens[tokens == 513] = 0
         p1 = F.one_hot(tokens, num_classes=self.num_classes).to(torch.float32)
         p0 = torch.zeros_like(p1)
         p0[:, 0] = 1.0
