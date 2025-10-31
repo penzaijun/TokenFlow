@@ -3,9 +3,6 @@ import torch
 import torch.nn as nn
 
 def normaliz_prob(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    """Clamp to non-negative and renormalize over the last dimension.
-    Keeps tensors on the simplex to behave like probabilities.
-    """
     x = torch.clamp(x, min=eps)
     x = x / x.sum(dim=-1, keepdim=True)
     return x

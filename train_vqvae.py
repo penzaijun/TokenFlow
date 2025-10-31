@@ -25,6 +25,7 @@ def parse_args():
     p.add_argument("--weight-decay", type=float, default=0.0)
     p.add_argument("--num-workers", type=int, default=0)
     p.add_argument("--max-len", type=int, default=None, help="optional cap on sequence length")
+    p.add_argument("--segment-len", type=int, default=None, help="fixed-length random segment for training")
     p.add_argument("--code-num", type=int, default=512)
     p.add_argument("--code-dim", type=int, default=512)
     p.add_argument("--width", type=int, default=512)
@@ -64,6 +65,7 @@ def train(args):
         batch_size=args.batch_size,
         num_workers=args.num_workers,
         max_len=args.max_len,
+        segment_len=args.segment_len,
         normalize=False,
     )
 
@@ -152,4 +154,3 @@ def train(args):
 if __name__ == "__main__":
     args = parse_args()
     train(args)
-

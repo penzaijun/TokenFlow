@@ -1,5 +1,3 @@
-# Partially from https://github.com/Mael-zys/T2M-GPT
-
 from typing import List, Optional, Union
 import torch
 import torch.nn as nn
@@ -142,26 +140,17 @@ class VQVae(nn.Module):
             self.quantizer = QuantizeReset(code_num, code_dim)
 
     def preprocess(self, x):
-        # (bs, T, Jx3) -> (bs, Jx3, T)
         x = x.permute(0, 2, 1)
         return x
 
     def postprocess(self, x):
-        # (bs, Jx3, T) ->  (bs, T, Jx3)
         x = x.permute(0, 2, 1)
         return x
 
     def forward(self, features: Tensor):
-        # Preprocess
         x_in = self.preprocess(features)
-
-        # Encode
         x_encoder = self.encoder(x_in)
-
-        # quantization
         x_quantized, loss, perplexity = self.quantizer(x_encoder)
-
-        # decoder
         x_decoder = self.decoder(x_quantized)
         x_out = self.postprocess(x_decoder)
 
@@ -176,12 +165,9 @@ class VQVae(nn.Module):
         x_in = self.preprocess(features)
         x_encoder = self.encoder(x_in)
         x_encoder = self.postprocess(x_encoder)
-        x_encoder = x_encoder.contiguous().view(-1,
-                                                x_encoder.shape[-1])  # (NT, C)
+        x_encoder = x_encoder.contiguous().view(-1, x_encoder.shape[-1])  # (NT, C)
         code_idx = self.quantizer.quantize(x_encoder)
         code_idx = code_idx.view(N, -1)
-
-        # latent, dist
         return code_idx, None
 
     def decode(self, z: Tensor):
@@ -189,7 +175,6 @@ class VQVae(nn.Module):
         x_d = self.quantizer.dequantize(z)
         x_d = x_d.view(1, -1, self.code_dim).permute(0, 2, 1).contiguous()
 
-        # decoder
         x_decoder = self.decoder(x_d)
         x_out = self.postprocess(x_decoder)
         return x_out
